@@ -2,88 +2,88 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import bcrypt
 import jwt
 from fastapi import HTTPException, status
 
-from app.auth.schemas import LoginRequest, LoginResponse, TokenData
+from app.auth.schemas import LoginRequest, TokenData
 
 # ---------------------------------------------------------------------------
-# Configuration (sourced from environment; defaults for local dev only)
+# Configuration (env-driven)
 # ---------------------------------------------------------------------------
-SECRET_KEY: str = os.environ["JWT_SECRET_KEY"]
-ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
+JWT_SECRET: str = os.environ["JWT_SECRET"]
+JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
 
 # ---------------------------------------------------------------------------
-# In-process user lookup — replace with a real repository call when the
-# users table / DB layer is wired up.  The repository contract is:
-#   get_user_by_email(email: str) -> dict | None
-# where the dict contains at least {"id", "email", "hashed_password"}.
+# Error constant — VERBATIM from validation-rules.json (NFR-03 / enumeration
+# resistance: the same message is always returned for any login failure).
 # ---------------------------------------------------------------------------
-
-try:
-    from app.users.repository import get_user_by_email  # type: ignore[import]
-except ImportError:  # pragma: no cover — placeholder until repo is implemented
-    async def get_user_by_email(email: str) -> dict | None:  # type: ignore[misc]
-        return None
+_INVALID_CREDENTIALS_MESSAGE = "Invalid email or password."
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Internal helpers
 # ---------------------------------------------------------------------------
 
 def _verify_password(plain: str, hashed: str) -> bool:
-    """Return True when *plain* matches the stored bcrypt *hashed* value."""
+    """Compare a plaintext password against a bcrypt hash."""
     return bcrypt.checkpw(plain.encode(), hashed.encode())
 
 
-def _create_access_token(subject: str, expires_delta: timedelta) -> str:
-    expire = datetime.now(tz=timezone.utc) + expires_delta
-    payload = {"sub": subject, "exp": expire}
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+def _create_access_token(subject: str, extra_claims: dict[str, Any] | None = None) -> tuple[str, int]:
+    """Return (encoded_jwt, expires_in_seconds)."""
+    expire_seconds = ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    now = datetime.now(tz=timezone.utc)
+    expire = now + timedelta(seconds=expire_seconds)
+    payload: dict[str, Any] = {
+        "sub": subject,
+        "iat": now,
+        "exp": expire,
+    }
+    if extra_claims:
+        payload.update(extra_claims)
+    encoded = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return encoded, expire_seconds
 
 
 # ---------------------------------------------------------------------------
 # Public service function
 # ---------------------------------------------------------------------------
 
-async def login(request: LoginRequest) -> LoginResponse:
-    """Authenticate a user by email + password and return a JWT access token.
-
-    NFR-03 enumeration resistance: every failure path raises the same 401
-    with the exact message from validation-rules.json.
+async def login_user(
+    payload: LoginRequest,
+    *,
+    user_repository: Any,  # injected; avoids circular imports
+) -> TokenData:
     """
-    _INVALID_CREDENTIALS_DETAIL = {
-        "code": "INVALID_CREDENTIALS",
-        "message": "Invalid email or password.",
-    }
+    Authenticate a user with email + password.
 
-    user: dict | None = await get_user_by_email(request.email)
+    Raises HTTP 401 with the enumeration-resistant message on any failure.
+    """
+    # 1. Look up the user by email
+    user = await user_repository.get_by_email(payload.email)
 
-    # Constant-time branch: always attempt a hash comparison even when the
-    # user is not found (prevents timing-based enumeration).
-    dummy_hash = "$2b$12$KIXl3mH7mGW/TjPVsb5Y4OqX3nU6d5V7Y8Z1A2B3C4D5E6F7G8H9I"  # noqa: S105 — not a real hash
-    stored_hash: str = user["hashed_password"] if user else dummy_hash
-
-    password_ok: bool = _verify_password(request.password, stored_hash)
-
-    if user is None or not password_ok:
+    # 2. Enumeration resistance: identical 401 whether user missing or wrong password
+    if user is None or not _verify_password(payload.password, user["password_hash"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=_INVALID_CREDENTIALS_DETAIL,
+            detail={
+                "error": {
+                    "code": "INVALID_CREDENTIALS",
+                    "message": _INVALID_CREDENTIALS_MESSAGE,
+                    "details": None,
+                }
+            },
         )
 
-    expires_delta = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = _create_access_token(
-        subject=str(user["id"]), expires_delta=expires_delta
-    )
+    # 3. Issue JWT
+    access_token, expires_in = _create_access_token(subject=str(user["id"]))
 
-    return LoginResponse(
-        data=TokenData(
-            access_token=access_token,
-            token_type="bearer",
-            expires_in=int(expires_delta.total_seconds()),
-        )
+    return TokenData(
+        access_token=access_token,
+        token_type="bearer",
+        expires_in=expires_in,
     )

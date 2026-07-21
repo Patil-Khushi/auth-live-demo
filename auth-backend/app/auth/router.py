@@ -1,34 +1,64 @@
-from fastapi import APIRouter, Response, status
+from __future__ import annotations
 
-from app.auth.schemas import ErrorResponse, LoginRequest, LoginResponse
-from app.auth.service import login as login_service
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.responses import JSONResponse
 
+from app.auth.schemas import ErrorDetail, ErrorResponse, LoginRequest, LoginResponse, TokenData
+from app.auth.service import login_user
+
+# ---------------------------------------------------------------------------
+# Router
+# ---------------------------------------------------------------------------
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
+# ---------------------------------------------------------------------------
+# Dependency: user repository
+# Kept as a FastAPI dependency so it can be overridden in tests.
+# ---------------------------------------------------------------------------
+
+def get_user_repository() -> object:
+    """Return the production user repository.
+
+    Import here to avoid module-level circular imports; override in tests.
+    """
+    from app.users.repository import UserRepository  # noqa: PLC0415
+
+    return UserRepository()
+
+
+# ---------------------------------------------------------------------------
+# POST /auth/login
+# operationId: loginUser
+# ---------------------------------------------------------------------------
+
 @router.post(
     "/login",
+    operation_id="loginUser",
     response_model=LoginResponse,
     status_code=status.HTTP_200_OK,
-    operation_id="loginUser",
     responses={
         401: {
             "description": "Invalid credentials",
             "model": ErrorResponse,
         },
-        422: {
-            "description": "Validation error",
+        429: {
+            "description": "Too many requests",
             "model": ErrorResponse,
         },
     },
+    summary="Authenticate with email and password",
 )
 async def login(
-    request: LoginRequest,
-    response: Response,
+    payload: LoginRequest,
+    user_repo: object = Depends(get_user_repository),
 ) -> LoginResponse:
-    """Authenticate with email and password; returns a JWT access token.
+    """Authenticate a user and return a short-lived JWT access token.
 
-    Corresponds to FR-02 (login) and FR-03 (JWT issuance).
-    Enumeration-resistant: identical error for unknown email and wrong password.
+    - Returns 200 with the access token on success.
+    - Returns 401 with a generic message on any authentication failure
+      (enumeration-resistant — same response whether the email is unknown
+      or the password is wrong).
     """
-    return await login_service(request)
+    token_data: TokenData = await login_user(payload, user_repository=user_repo)
+    return LoginResponse(data=token_data)

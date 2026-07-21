@@ -3,8 +3,8 @@ from typing import Any
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr = Field(..., description="User's email address")
-    password: str = Field(..., description="User's password")
+    email: EmailStr
+    password: str = Field(..., min_length=1)
 
 
 class TokenData(BaseModel):
