@@ -3,62 +3,56 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
 
-from app.auth.schemas import ErrorDetail, ErrorResponse, LoginRequest, LoginResponse, TokenData
-from app.auth.service import login_user
+from app.auth.schemas import LoginRequest, TokenResponse
+from app.auth.service import login as login_service
 
 # ---------------------------------------------------------------------------
-# Router
+# Lazy import of the repository to avoid circular dependencies at module load.
+# The repository module must expose `get_user_by_email(email: str) -> dict | None`.
 # ---------------------------------------------------------------------------
+
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-# ---------------------------------------------------------------------------
-# Dependency: user repository
-# Kept as a FastAPI dependency so it can be overridden in tests.
-# ---------------------------------------------------------------------------
+def _get_user_repo():
+    """Return the concrete user lookup callable from the repository layer."""
+    from app.auth.repository import get_user_by_email  # noqa: PLC0415
 
-def get_user_repository() -> object:
-    """Return the production user repository.
+    return get_user_by_email
 
-    Import here to avoid module-level circular imports; override in tests.
-    """
-    from app.users.repository import UserRepository  # noqa: PLC0415
-
-    return UserRepository()
-
-
-# ---------------------------------------------------------------------------
-# POST /auth/login
-# operationId: loginUser
-# ---------------------------------------------------------------------------
 
 @router.post(
     "/login",
-    operation_id="loginUser",
-    response_model=LoginResponse,
+    response_model=TokenResponse,
     status_code=status.HTTP_200_OK,
+    operation_id="loginUser",
+    summary="Authenticate with email and password",
     responses={
+        200: {"model": TokenResponse, "description": "Authentication successful"},
         401: {
             "description": "Invalid credentials",
-            "model": ErrorResponse,
+            "content": {
+                "application/json": {
+                    "example": {
+                        "error": {
+                            "code": "INVALID_CREDENTIALS",
+                            "message": "Invalid email or password.",
+                        }
+                    }
+                }
+            },
         },
-        429: {
-            "description": "Too many requests",
-            "model": ErrorResponse,
-        },
+        429: {"description": "Too many requests"},
     },
-    summary="Authenticate with email and password",
 )
 async def login(
     payload: LoginRequest,
-    user_repo: object = Depends(get_user_repository),
-) -> LoginResponse:
-    """Authenticate a user and return a short-lived JWT access token.
+    get_user_by_email=Depends(_get_user_repo),
+) -> TokenResponse:
+    """FR-02 / FR-03 — Email + password login returning a JWT access token.
 
-    - Returns 200 with the access token on success.
-    - Returns 401 with a generic message on any authentication failure
-      (enumeration-resistant — same response whether the email is unknown
-      or the password is wrong).
+    Rate-limiting is applied at the ASGI middleware layer (NFR-08).
+    Enumeration-resistant: unknown email and wrong password produce identical
+    401 responses (NFR-03).
     """
-    token_data: TokenData = await login_user(payload, user_repository=user_repo)
-    return LoginResponse(data=token_data)
+    return await login_service(payload, get_user_by_email)
